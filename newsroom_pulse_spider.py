@@ -1,12 +1,12 @@
 """
-India Media Pulse V3.0 — 100% Free Newsroom Engine (₹0/Month, Zero Cloud Console, Zero Brand Exposure)
+India Media Pulse V3.5 — 100% Free Real-Time Newsroom Engine (₹0/Month, Zero Brand Exposure)
 Modules:
 1. 14-Site News Sitemap + Google News RSS + lastmod Churn Tracker
 2. 14-Channel YouTube Pulse (Zero API Key — Native Atom XML Live Views + Speed)
-3. Authentic X (Twitter) Feed via Apify Free Tier ($5/mo credit, capped at 900 tweets/day, 7 AM–11 PM IST)
-4. AI Story-Picker Brain (Gemini API Free Tier or Groq Free Tier — Hindi/English merge, Discover Headlines, MP/CG Angle)
-5. Own-Site 100-Point Discover & Ranking Auditor (Scores latest 25 published own-site articles + Red Fix Chips)
-6. Trigger-Based SerpApi P1 Intel (Capped at 8/day) + 10-Point Competitor X-Ray + Optional Telegram P1 Alerts
+3. Authentic X (Twitter) Feed via Apify Free Tier (kaitoeasyapi queryType=Latest, 2 compact batches, always runs on manual trigger)
+4. Real-Time Google Top Stories (4 Beats) + Google Trends India Breakout (Unlimited, Every 5 Min, ₹0) — fed directly into AI Brain
+5. AI Story-Picker Brain (Gemini 2.5-flash -> 2.0-flash -> 2.5-flash-lite + Groq llama-3.3-70b-versatile fallback)
+6. 20-Parameter 4-Pillar Discover & Ranking Auditor (Technical + SEO + Semantic/Schema + GEO/AEO = 100 pts) + Deduped Competitor X-Ray
 """
 
 import asyncio
@@ -72,13 +72,13 @@ if OWN_YT_HANDLE:
     YOUTUBE_CHANNELS.insert(0, {"name": OWN_SITE_NAME, "handle": OWN_YT_HANDLE, "is_own": True})
 
 DEFAULT_X_HANDLES = [
-    "ANI", "PTI_News", "PIB_India", "IMDWeather", "RailMinIndia",
-    "ECISVEEP", "PMOIndia", "BCCI", "CMMadhyaPradesh", "ChhattisgarhCMO",
-    "JansamparkMP", "DPRChhattisgarh", "HMOIndia", "FinMinIndia", "MoHFW_INDIA",
+    "ANI", "PTI_News", "PIB_India", "PMOIndia", "CMMadhyaPradesh", "ChhattisgarhCMO",
+    "JansamparkMP", "DPRChhattisgarh", "IMDWeather", "RailMinIndia", "ECISVEEP",
+    "BCCI", "HMOIndia", "FinMinIndia", "MoHFW_INDIA", "DrMohanYadav51",
 ]
 
 SERP_DAILY_CAP = 8
-APIFY_DAILY_TWEET_CAP = 900  # ~27,000 tweets/mo @ $0.14/1k = ~$3.78/mo (safely inside $5 free credit!)
+APIFY_DAILY_TWEET_CAP = 900
 SERP_LOCATION = os.getenv("SERP_LOCATION", "Bhopal, Madhya Pradesh, India").strip()
 
 HEADERS = {
@@ -348,33 +348,25 @@ async def run_web_spider(client: httpx.AsyncClient, sb: Client) -> List[Dict[str
     print(f"[Web Spider] Synced {len(articles)} articles across {len(WEBSITES)} sites.")
     return articles
 
-async def fetch_google_trends_india(client: httpx.AsyncClient) -> List[str]:
-    try:
-        r = await client.get("https://trends.google.com/trending/rss?geo=IN", headers=HEADERS, timeout=10)
-        if r.status_code == 200:
-            soup = BeautifulSoup(sanitize_xml(r.text), "xml")
-            return [normalize_title(t.text) for t in soup.find_all("title")[1:45] if t.text]
-    except Exception:
-        pass
-    return []
-
 # ============================================================================
-# 5. AUTHENTIC X (TWITTER) FEED VIA APIFY FREE TIER ($5/MO GUARDED)
+# 5. AUTHENTIC X (TWITTER) FEED VIA APIFY FREE TIER
 # ============================================================================
 
 async def run_apify_x_feed(client: httpx.AsyncClient, sb: Client) -> List[Dict[str, Any]]:
     apify_token = os.getenv("APIFY_TOKEN", "").strip()
     if not apify_token:
+        print("[Apify X] APIFY_TOKEN secret is empty — skipping.")
         return []
 
+    is_manual = os.getenv("GITHUB_EVENT_NAME", "") == "workflow_dispatch"
     ist_now = now_ist()
-    # Sleep 11 PM – 7 AM IST to save 33% Apify credits
-    if ist_now.hour < 7 or ist_now.hour >= 23:
+
+    if not is_manual and (ist_now.hour < 7 or ist_now.hour >= 23):
         print("[Apify X] Night sleep window (11 PM–7 AM IST) — saving free credits.")
         return []
 
-    # Run every ~10 minutes (skip odd 5-min ticks to keep usage ~$3.50/mo)
-    if ist_now.minute % 10 >= 5:
+    if not is_manual and (ist_now.minute % 10 >= 5):
+        print(f"[Apify X] Skipping odd 5-min tick (IST :{ist_now.minute:02d}) to preserve $5 free credit.")
         return []
 
     today_str = now_utc().date().isoformat()
@@ -389,29 +381,50 @@ async def run_apify_x_feed(client: httpx.AsyncClient, sb: Client) -> List[Dict[s
 
     handles_env = os.getenv("X_HANDLES", "").strip()
     handles = [h.strip().lstrip("@") for h in handles_env.split(",") if h.strip()] if handles_env else DEFAULT_X_HANDLES
-    handles = handles[:25]
-    query = " OR ".join(f"from:{h}" for h in handles) + " -is:retweet"
+    handles = handles[:16]
 
-    actor_url = f"https://api.apify.com/v2/acts/kaitoeasyapi~twitter-x-data-tweet-scraper-pay-per-result-cheapest/run-sync-get-dataset-items?token={apify_token}"
+    search_terms = []
+    for i in range(0, len(handles), 8):
+        chunk = handles[i:i + 8]
+        if chunk:
+            q = "(" + " OR ".join(f"from:{h}" for h in chunk) + ") -filter:retweets -filter:replies"
+            search_terms.append(q)
+
+    remaining = max(5, APIFY_DAILY_TWEET_CAP - tweets_today)
+    per_term_max = min(15, max(5, remaining // max(1, len(search_terms))))
+
+    actor_url = "https://api.apify.com/v2/acts/kaitoeasyapi~twitter-x-data-tweet-scraper-pay-per-result-cheapest/run-sync-get-dataset-items"
     payload = {
-        "searchTerms": [query],
-        "maxItems": min(25, APIFY_DAILY_TWEET_CAP - tweets_today),
-        "sort": "Latest",
+        "searchTerms": search_terms,
+        "maxItems": per_term_max,
+        "queryType": "Latest",
     }
 
     saved: List[Dict[str, Any]] = []
+    seen_ids = set()
     try:
-        r = await client.post(actor_url, json=payload, timeout=55)
+        print(f"[Apify X] Calling kaitoeasyapi with {len(search_terms)} queries (maxItems={per_term_max}/query)...")
+        r = await client.post(
+            actor_url,
+            headers={"Authorization": f"Bearer {apify_token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=90,
+        )
         if r.status_code not in (200, 201):
-            print(f"[Apify X] HTTP {r.status_code}: {r.text[:200]}")
+            print(f"[Apify X] HTTP {r.status_code}: {r.text[:350]}")
             return []
-        items = r.json() if isinstance(r.json(), list) else []
+        raw_items = r.json()
+        items = raw_items if isinstance(raw_items, list) else []
+        print(f"[Apify X] Raw items returned by Apify: {len(items)}")
         now_iso = now_utc().isoformat()
         for it in items:
+            if not isinstance(it, dict):
+                continue
             tid = str(it.get("id") or it.get("tweetId") or "")
             text = (it.get("text") or it.get("fullText") or "").strip()
-            if not tid or not text:
+            if not tid or not text or tid in seen_ids:
                 continue
+            seen_ids.add(tid)
             author = it.get("author") or {}
             handle = (author.get("userName") or author.get("screen_name") or it.get("userName") or "x_user").lstrip("@")
             saved.append({
@@ -433,12 +446,117 @@ async def run_apify_x_feed(client: httpx.AsyncClient, sb: Client) -> List[Dict[s
                 "last_apify_date": today_str,
             }).eq("id", 1).execute()
             print(f"[Apify X] Saved {len(saved)} authentic tweets (Today: {tweets_today + len(saved)}/{APIFY_DAILY_TWEET_CAP}).")
+        else:
+            print("[Apify X] 0 valid tweets parsed from Apify response.")
     except Exception as e:
         print(f"[Apify X err]: {e}")
     return saved
 
 # ============================================================================
-# 6. CLUSTERING ENGINE (BREAK_NOW vs ANGLE vs SKIP)
+# 6. REAL-TIME GOOGLE TOP STORIES (4 BEATS) + GOOGLE TRENDS BREAKOUT (₹0, EVERY 5 MIN)
+# ============================================================================
+
+async def run_realtime_google_news_and_trends(client: httpx.AsyncClient, sb: Client) -> Dict[str, Any]:
+    now_iso = now_utc().isoformat()
+    trends_norm: List[str] = []
+    live_headlines: List[Dict[str, str]] = []
+
+    feeds = [
+        ("live_top_stories_hi", "🔴 Live Google Top Stories — India Hindi", "https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi"),
+        ("live_top_stories_mpcg", "📍 Live Top Stories — MP & Chhattisgarh", "https://news.google.com/rss/search?q=%E0%A4%AE%E0%A4%A7%E0%A5%8D%E0%A4%AF+%E0%A4%AA%E0%A5%8D%E0%A4%B0%E0%A4%A6%E0%A5%87%E0%A4%B6+OR+%E0%A4%9B%E0%A4%A4%E0%A5%8D%E0%A4%A4%E0%A5%80%E0%A4%B8%E0%A4%97%E0%A4%A2%E0%A4%BC+when:12h&hl=hi&gl=IN&ceid=IN:hi"),
+        ("live_top_stories_politics", "🏛️ Live Top Stories — National & Politics", "https://news.google.com/rss/headlines/section/topic/NATION?hl=hi&gl=IN&ceid=IN:hi"),
+        ("live_top_stories_sports_ent", "🏏 Live Top Stories — Sports & Viral", "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=hi&gl=IN&ceid=IN:hi"),
+    ]
+    for key, title, url in feeds:
+        try:
+            r = await client.get(url, headers=HEADERS, timeout=12)
+            if r.status_code != 200:
+                continue
+            soup = BeautifulSoup(sanitize_xml(r.text), "xml")
+            stories = []
+            for idx, item in enumerate(soup.find_all("item")[:10], start=1):
+                t_el, l_el, s_el = item.find("title"), item.find("link"), item.find("source")
+                if not (t_el and l_el):
+                    continue
+                raw_t = t_el.text.strip()
+                src = s_el.text.strip() if s_el else ""
+                clean_t = re.sub(r"\s+-\s+[^-]+$", "", raw_t)
+                stories.append({"pos": idx, "source": src or "Google News", "title": clean_t, "link": l_el.text.strip(), "date": "Live"})
+                if idx <= 3:
+                    live_headlines.append({"source": src or "Google News", "title": clean_t, "link": l_el.text.strip()})
+            if stories:
+                own_hit = bool(OWN_DOMAIN) and any(
+                    OWN_SITE_NAME.lower() in (s["source"] or "").lower() or OWN_DOMAIN in (s["link"] or "").lower()
+                    for s in stories
+                )
+                sb.table("serp_intel").upsert({
+                    "cluster_key": key,
+                    "query": key,
+                    "topic_title": title,
+                    "top_stories": stories,
+                    "ai_overview_present": False,
+                    "ai_overview_sources": [],
+                    "paa_questions": [],
+                    "own_in_top_stories": own_hit,
+                    "own_in_aio": False,
+                    "created_at": now_iso,
+                }).execute()
+        except Exception as e:
+            print(f"[Live Top Stories err] {key}: {e}")
+
+    try:
+        r = await client.get("https://trends.google.com/trending/rss?geo=IN", headers=HEADERS, timeout=12)
+        if r.status_code == 200:
+            soup = BeautifulSoup(sanitize_xml(r.text), "xml")
+            trend_stories = []
+            trend_terms = []
+            for idx, item in enumerate(soup.find_all("item")[:10], start=1):
+                t_el = item.find("title")
+                tr_el = item.find("ht:approx_traffic") or item.find("approx_traffic")
+                ni_el = item.find("ht:news_item") or item.find("news_item")
+                if not t_el:
+                    continue
+                term = t_el.text.strip()
+                trends_norm.append(normalize_title(term))
+                traffic = tr_el.text.strip() if tr_el else "Trending"
+                trend_terms.append(f"{term} ({traffic})")
+                n_title = term
+                n_link = f"https://www.google.com/search?q={urllib.parse.quote(term)}"
+                n_src = traffic
+                if ni_el:
+                    nt = ni_el.find("ht:news_item_title") or ni_el.find("news_item_title")
+                    nu = ni_el.find("ht:news_item_url") or ni_el.find("news_item_url")
+                    ns = ni_el.find("ht:news_item_source") or ni_el.find("news_item_source")
+                    if nt and nt.text:
+                        n_title = f"{term} — {nt.text.strip()}"
+                    if nu and nu.text:
+                        n_link = nu.text.strip()
+                    if ns and ns.text:
+                        n_src = f"{traffic} · {ns.text.strip()}"
+                trend_stories.append({"pos": idx, "source": n_src, "title": n_title, "link": n_link, "date": "Live"})
+                if idx <= 4:
+                    live_headlines.append({"source": f"Google Trends {traffic}", "title": n_title, "link": n_link})
+            if trend_stories:
+                sb.table("serp_intel").upsert({
+                    "cluster_key": "live_trends_in",
+                    "query": "live_trends_in",
+                    "topic_title": "🔥 Google Trends India — Real-Time Breakout Searches",
+                    "top_stories": trend_stories,
+                    "ai_overview_present": False,
+                    "ai_overview_sources": [],
+                    "paa_questions": trend_terms[:8],
+                    "own_in_top_stories": False,
+                    "own_in_aio": False,
+                    "created_at": now_iso,
+                }).execute()
+                print(f"[Live Trends] Updated {len(trend_stories)} real-time India breakout trends.")
+    except Exception as e:
+        print(f"[Live Trends err]: {e}")
+
+    return {"trends_norm": [t for t in trends_norm if t], "live_headlines": live_headlines}
+
+# ============================================================================
+# 7. CLUSTERING ENGINE (BREAK_NOW vs ANGLE vs SKIP)
 # ============================================================================
 
 def cluster_and_score(
@@ -516,7 +634,7 @@ def cluster_and_score(
     return active
 
 # ============================================================================
-# 7. AI NEWSROOM STORY-PICKER BRAIN (GEMINI FREE / GROQ FREE)
+# 8. AI NEWSROOM STORY-PICKER BRAIN (GEMINI MULTI-MODEL + GROQ FALLBACK)
 # ============================================================================
 
 async def run_ai_newsroom_brain(
@@ -525,33 +643,38 @@ async def run_ai_newsroom_brain(
     clusters: List[Dict[str, Any]],
     x_tweets: List[Dict[str, Any]],
     yt_videos: List[Dict[str, Any]],
+    live_headlines: List[Dict[str, str]],
 ) -> List[Dict[str, Any]]:
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     if not gemini_key and not groq_key:
+        print("[AI Brain] Neither GEMINI_API_KEY nor GROQ_API_KEY is set — skipping.")
         return []
 
-    # Pull recent X tweets from DB if current tick skipped Apify
     if not x_tweets:
         x_tweets = sb.table("x_signals").select("handle,text,url,likes,retweets").order("fetched_at", desc=True).limit(15).execute().data or []
 
     feed_lines = []
-    for t in x_tweets[:15]:
+    for t in x_tweets[:12]:
         feed_lines.append(f"[X {t['handle']}] {t['text'][:180]} | URL: {t['url']}")
-    for c in clusters[:15]:
+    for c in clusters[:12]:
         status = "GAP_NOT_COVERED" if not c["own_covered"] else "COVERED"
-        feed_lines.append(f"[WEB {c['action_verdict']} {status} {c['web_count']}sites {c['max_yt_speed']}/hr] {c['canonical_title']} | URL: {c.get('top_competitor_url','')}")
+        best_url = c.get("top_competitor_url") or c.get("own_url") or ""
+        feed_lines.append(f"[WEB {c['action_verdict']} {status} {c['web_count']}sites {c['max_yt_speed']}/hr] {c['canonical_title']} | URL: {best_url}")
     for v in sorted(yt_videos, key=lambda x: x.get("speed_per_hr", 0), reverse=True)[:8]:
         feed_lines.append(f"[YT {v['channel_name']} {v['speed_per_hr']}/hr] {v['title']} | URL: {v['url']}")
+    for lh in live_headlines[:10]:
+        feed_lines.append(f"[TOP_STORY {lh['source']}] {lh['title']} | URL: {lh['link']}")
 
     if not feed_lines:
+        print("[AI Brain] No live signals to analyze.")
         return []
 
     prompt = (
         "You are Chief Digital Newsroom Editor for a leading Hindi news website covering Madhya Pradesh, Chhattisgarh, and National India.\n"
-        "Analyze these live incoming X (Twitter), Web, and YouTube signals. Merge Hindi+English duplicates, IGNORE PR/fluff/birthday wishes, "
+        "Analyze these live incoming X (Twitter), Web, YouTube, and Google Top Stories/Trends signals. Merge Hindi+English duplicates, IGNORE PR/fluff/birthday wishes, "
         "and pick ONLY the TOP 5 highest-impact Breaking or Google Discover viral stories.\n"
-        "Return STRICT JSON array (no markdown) with exact keys:\n"
+        "Return STRICT JSON array (no markdown fences) with exact keys:\n"
         '[{"priority_score": 92, "topic_summary": "short topic", "why_now": "1 crisp Hinglish line why desk must publish NOW", '
         '"headline_hi_1": "Ready Hindi Discover headline (45-70 chars, entity-rich, high CTR, zero clickbait)", '
         '"headline_hi_2": "Alternative Hindi headline", '
@@ -561,35 +684,57 @@ async def run_ai_newsroom_brain(
     )
 
     raw_text = ""
-    try:
-        if gemini_key:
-            r = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}",
-                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}},
-                timeout=30,
-            )
-            if r.status_code == 200:
-                raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        elif groq_key:
-            r = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}"},
-                json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
-                timeout=30,
-            )
-            if r.status_code == 200:
-                raw_text = r.json()["choices"][0]["message"]["content"]
-    except Exception as e:
-        print(f"[AI Brain err]: {e}")
-        return []
+    if gemini_key:
+        for model in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]:
+            try:
+                r = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}",
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}},
+                    timeout=35,
+                )
+                if r.status_code == 200:
+                    cands = r.json().get("candidates") or []
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts") or []
+                        raw_text = "".join(pt.get("text", "") for pt in parts if "text" in pt).strip()
+                    if raw_text:
+                        print(f"[AI Brain] Gemini succeeded via {model} ({len(raw_text)} chars).")
+                        break
+                    else:
+                        print(f"[AI Brain] {model} empty candidates: {r.text[:250]}")
+                else:
+                    print(f"[AI Brain] {model} HTTP {r.status_code}: {r.text[:250]}")
+            except Exception as e:
+                print(f"[AI Brain] {model} exception: {e}")
+
+    if not raw_text and groq_key:
+        for g_model in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+            try:
+                r = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json={"model": g_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+                    timeout=30,
+                )
+                if r.status_code == 200:
+                    raw_text = r.json()["choices"][0]["message"]["content"]
+                    print(f"[AI Brain] Groq succeeded via {g_model} ({len(raw_text)} chars).")
+                    break
+                else:
+                    print(f"[AI Brain] Groq {g_model} HTTP {r.status_code}: {r.text[:250]}")
+            except Exception as e:
+                print(f"[AI Brain] Groq {g_model} exception: {e}")
 
     if not raw_text:
+        print("[AI Brain] All AI providers failed or returned empty response.")
         return []
 
     try:
         cleaned = re.sub(r"^```(?:json)?|```$", "", raw_text.strip(), flags=re.M).strip()
-        picks = json.loads(cleaned)
+        parsed = json.loads(cleaned)
+        picks = parsed if isinstance(parsed, list) else (parsed.get("picks") or parsed.get("stories") or [])
         if not isinstance(picks, list):
+            print(f"[AI Brain] Unexpected JSON structure: {str(parsed)[:200]}")
             return []
         now_iso = now_utc().isoformat()
         rows = []
@@ -612,22 +757,28 @@ async def run_ai_newsroom_brain(
             })
         if rows:
             sb.table("brain_picks").upsert(rows).execute()
-            print(f"[AI Brain] Generated {len(rows)} top desk story picks.")
+            print(f"[AI Brain] Saved {len(rows)} top desk story picks to Supabase.")
         return rows
     except Exception as e:
-        print(f"[AI Brain JSON parse err]: {e}")
+        print(f"[AI Brain JSON parse err]: {e} | Raw: {raw_text[:250]}")
         return []
 
 # ============================================================================
-# 8. 100-POINT DISCOVER & RANKING AUDITOR (OWN SITE + COMPETITOR X-RAY)
+# 9. 20-PARAMETER 4-PILLAR DISCOVER & RANKING AUDITOR (TECH + SEO + SEMANTIC + GEO)
 # ============================================================================
 
-async def audit_article_10pt(client: httpx.AsyncClient, url: str) -> Dict[str, Any]:
+async def audit_article_20pt(client: httpx.AsyncClient, url: str) -> Dict[str, Any]:
     res = {
-        "max_image_preview": False, "og_image_large": False, "news_article_schema": False,
-        "faq_or_video_schema": False, "headline_ok": False, "ttfb_sec": None,
-        "word_count": 0, "h2_count": 0, "aeo_lead_ok": False,
-        "has_highlights_or_table": False, "has_official_citation": False,
+        "max_image_preview": False, "og_image_large": False, "ttfb_sec": None, "ttfb_ok": False,
+        "canonical_ok": False, "indexable_mobile_ok": False,
+        "headline_ok": False, "h1_len": 0, "meta_desc_ok": False, "meta_desc_len": 0,
+        "heading_hierarchy_ok": False, "h2_count": 0, "internal_links_ok": False,
+        "internal_links_count": 0, "img_alt_ok": False,
+        "news_article_schema": False, "author_publisher_schema": False, "date_modified_ok": False,
+        "faq_or_video_schema": False, "depth_ok": False, "word_count": 0,
+        "aeo_lead_ok": False, "has_highlights_or_table": False, "has_official_citation": False,
+        "entities_data_ok": False, "question_h2_ok": False,
+        "pillar_tech": 0, "pillar_seo": 0, "pillar_semantic": 0, "pillar_geo": 0,
         "score": 0, "fix_chips": [],
     }
     try:
@@ -636,66 +787,117 @@ async def audit_article_10pt(client: httpx.AsyncClient, url: str) -> Dict[str, A
         res["ttfb_sec"] = round(time.monotonic() - t0, 2)
         if r.status_code != 200:
             return res
-        html = r.text
-        soup = BeautifulSoup(html, "lxml")
+        soup = BeautifulSoup(r.text, "lxml")
+        parsed_host = urllib.parse.urlparse(url).netloc.lower().replace("www.", "")
 
+        # --- PILLAR 1: TECHNICAL & DISCOVER ---
         robots = " ".join(m.get("content", "").lower() for m in soup.find_all("meta", attrs={"name": re.compile("robots", re.I)}))
         res["max_image_preview"] = "max-image-preview:large" in robots
 
         og_w = soup.find("meta", attrs={"property": "og:image:width"})
         og_img = soup.find("meta", attrs={"property": "og:image"})
+        tw_card = soup.find("meta", attrs={"name": re.compile("^twitter:card$", re.I)})
         if og_w and og_w.get("content", "").isdigit():
             res["og_image_large"] = int(og_w["content"]) >= 1200
-        elif og_img and og_img.get("content"):
+        elif og_img and og_img.get("content") and tw_card and "summary_large_image" in (tw_card.get("content") or "").lower():
             res["og_image_large"] = True
 
-        h1 = soup.find("h1")
-        h1_len = len(h1.get_text(" ", strip=True)) if h1 else 0
-        res["headline_ok"] = 30 <= h1_len <= 90
+        res["ttfb_ok"] = res["ttfb_sec"] is not None and res["ttfb_sec"] <= 0.9
 
-        ld_blob = " ".join(s.string or "" for s in soup.find_all("script", attrs={"type": "application/ld+json"}))
-        res["news_article_schema"] = ("NewsArticle" in ld_blob) and ("datePublished" in ld_blob)
-        res["faq_or_video_schema"] = ("FAQPage" in ld_blob) or ("VideoObject" in ld_blob) or ("dateModified" in ld_blob)
+        canon = soup.find("link", attrs={"rel": lambda v: v and "canonical" in (v if isinstance(v, list) else [v])})
+        res["canonical_ok"] = bool(canon and canon.get("href", "").startswith("http"))
+
+        viewport = soup.find("meta", attrs={"name": re.compile("viewport", re.I)})
+        res["indexable_mobile_ok"] = ("noindex" not in robots) and bool(viewport)
+
+        # --- PILLAR 2: SEO & ON-PAGE ---
+        h1s = soup.find_all("h1")
+        h1_len = len(h1s[0].get_text(" ", strip=True)) if h1s else 0
+        res["h1_len"] = h1_len
+        res["headline_ok"] = 30 <= h1_len <= 95
+
+        md = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+        md_len = len((md.get("content") or "").strip()) if md else 0
+        res["meta_desc_len"] = md_len
+        res["meta_desc_ok"] = 70 <= md_len <= 180
 
         body = soup.find("article") or soup.find("main") or soup.body
+        h2_tags = body.find_all(["h2", "h3"]) if body else []
+        res["h2_count"] = len(h2_tags)
+        res["heading_hierarchy_ok"] = (len(h1s) == 1) and (res["h2_count"] >= 2)
+
+        int_links = 0
+        ext_links = []
         if body:
-            paras = [p.get_text(" ", strip=True) for p in body.find_all("p") if len(p.get_text(strip=True)) > 25]
-            words = sum(len(p.split()) for p in paras)
-            res["word_count"] = words
-            res["h2_count"] = len(body.find_all(["h2", "h3"]))
-            if paras:
-                lead_words = len(paras[0].split())
-                res["aeo_lead_ok"] = 20 <= lead_words <= 65
-            res["has_highlights_or_table"] = bool(body.find("table") or len(body.find_all("li")) >= 3)
-            links = [a.get("href", "").lower() for a in body.find_all("a", href=True)]
-            res["has_official_citation"] = any(any(d in lk for d in OFFICIAL_DOMAINS) for lk in links)
+            for a in body.find_all("a", href=True):
+                href = (a.get("href") or "").strip().lower()
+                if href.startswith("/") or (parsed_host and parsed_host in href):
+                    int_links += 1
+                elif href.startswith("http"):
+                    ext_links.append(href)
+        res["internal_links_count"] = int_links
+        res["internal_links_ok"] = int_links >= 3
 
-        score = 0
-        fixes = []
-        if res["max_image_preview"]: score += 15
-        else: fixes.append("Add max-image-preview:large")
-        if res["og_image_large"]: score += 15
-        else: fixes.append("OG Image < 1200px")
-        if res["news_article_schema"]: score += 15
-        else: fixes.append("Missing NewsArticle JSON-LD")
-        if res["headline_ok"]: score += 10
-        else: fixes.append(f"H1 length ({h1_len}ch) off-target")
-        if res["ttfb_sec"] is not None and res["ttfb_sec"] <= 0.9: score += 10
-        else: fixes.append(f"Slow TTFB ({res['ttfb_sec']}s)")
-        if res["word_count"] >= 350 and res["h2_count"] >= 2: score += 10
-        elif res["word_count"] >= 200: score += 5; fixes.append(f"Thin depth ({res['word_count']}w / {res['h2_count']} H2)")
-        else: fixes.append(f"Too short ({res['word_count']}w < 350w)")
-        if res["aeo_lead_ok"]: score += 10
-        else: fixes.append("Fix 40-word AEO Lead")
-        if res["has_highlights_or_table"]: score += 5
-        else: fixes.append("Add Highlights / Table")
-        if res["has_official_citation"]: score += 5
-        else: fixes.append("Add Official Source/Embed")
-        if res["faq_or_video_schema"]: score += 5
-        else: fixes.append("Add FAQ/Video Schema")
+        imgs = body.find_all("img") if body else []
+        imgs_with_alt = [im for im in imgs if len((im.get("alt") or "").strip()) >= 5]
+        res["img_alt_ok"] = (len(imgs) == 0) or (len(imgs_with_alt) >= max(1, len(imgs) // 2))
 
-        res["score"] = score
-        res["fix_chips"] = fixes[:5]
+        # --- PILLAR 3: SEMANTIC, SCHEMA & E-E-A-T ---
+        ld_blob = " ".join(s.string or "" for s in soup.find_all("script", attrs={"type": "application/ld+json"}))
+        res["news_article_schema"] = ("NewsArticle" in ld_blob) and ("datePublished" in ld_blob)
+        res["author_publisher_schema"] = ('"author"' in ld_blob) and ('"publisher"' in ld_blob)
+        res["date_modified_ok"] = "dateModified" in ld_blob
+        res["faq_or_video_schema"] = ("FAQPage" in ld_blob) or ("VideoObject" in ld_blob) or ("BreadcrumbList" in ld_blob)
+
+        paras = [p.get_text(" ", strip=True) for p in body.find_all("p") if len(p.get_text(strip=True)) > 25] if body else []
+        full_text = " ".join(paras)
+        words = len(full_text.split())
+        res["word_count"] = words
+        res["depth_ok"] = words >= 350
+
+        # --- PILLAR 4: GEO / AI OVERVIEWS & AEO ---
+        if paras:
+            lead_words = len(paras[0].split())
+            res["aeo_lead_ok"] = 20 <= lead_words <= 65
+
+        res["has_highlights_or_table"] = bool(body and (body.find("table") or len(body.find_all("li")) >= 3))
+        res["has_official_citation"] = any(any(d in lk for d in OFFICIAL_DOMAINS) for lk in ext_links) or bool(body and body.find("blockquote"))
+
+        data_hits = re.findall(r"(\d+%|\d+\s*(?:करोड़|लाख|हजार|रुपये|साल|दिन|बजे|km|cr|lakh)|₹\s*\d+|\b202[4-9]\b)", full_text, re.I)
+        res["entities_data_ok"] = len(data_hits) >= 3
+
+        q_words = ("?", "क्या", "कैसे", "कब", "कौन", "क्यों", "कितना", "कहां", "what", "how", "when", "why", "who")
+        res["question_h2_ok"] = any(any(qw in h.get_text(" ", strip=True).lower() for qw in q_words) for h in h2_tags)
+
+        # --- SCORE AGGREGATION (5 pts x 20 checks = 100 pts) ---
+        p_tech = sum(5 for k in ["max_image_preview", "og_image_large", "ttfb_ok", "canonical_ok", "indexable_mobile_ok"] if res[k])
+        p_seo = sum(5 for k in ["headline_ok", "meta_desc_ok", "heading_hierarchy_ok", "internal_links_ok", "img_alt_ok"] if res[k])
+        p_sem = sum(5 for k in ["news_article_schema", "author_publisher_schema", "date_modified_ok", "faq_or_video_schema", "depth_ok"] if res[k])
+        p_geo = sum(5 for k in ["aeo_lead_ok", "has_highlights_or_table", "has_official_citation", "entities_data_ok", "question_h2_ok"] if res[k])
+
+        res["pillar_tech"] = p_tech
+        res["pillar_seo"] = p_seo
+        res["pillar_semantic"] = p_sem
+        res["pillar_geo"] = p_geo
+        res["score"] = p_tech + p_seo + p_sem + p_geo
+
+        fix_map = [
+            ("max_image_preview", "Add max-image-preview:large"),
+            ("og_image_large", "OG Image < 1200px or missing summary_large_image"),
+            ("news_article_schema", "Missing NewsArticle JSON-LD"),
+            ("canonical_ok", "Missing Canonical URL"),
+            ("headline_ok", f"H1 length ({h1_len}ch) off-target"),
+            ("meta_desc_ok", f"Meta Desc ({md_len}ch) missing/short"),
+            ("ttfb_ok", f"Slow TTFB ({res['ttfb_sec']}s)"),
+            ("depth_ok", f"Thin article ({words}w < 350w)"),
+            ("aeo_lead_ok", "Fix 40w Direct AEO Lead"),
+            ("question_h2_ok", "Add Question H2 for PAA/AIO"),
+            ("has_highlights_or_table", "Add Highlights / Table"),
+            ("has_official_citation", "Add Official Source / Quote"),
+            ("internal_links_ok", f"Low Internal Links ({int_links} < 3)"),
+            ("author_publisher_schema", "Missing Author/Publisher LD"),
+        ]
+        res["fix_chips"] = [msg for key, msg in fix_map if not res[key]][:6]
     except Exception as e:
         print(f"[Audit err] {url}: {e}")
     return res
@@ -705,16 +907,18 @@ async def run_own_site_discover_auditor(client: httpx.AsyncClient, sb: Client, a
     if not own_articles:
         return
 
-    # Skip articles already audited in the last 6 hours to keep 5-min runs fast
-    cutoff = now_utc() - timedelta(hours=6)
-    existing = sb.table("own_article_audits").select("url_hash,audited_at").in_("url_hash", [a["url_hash"] for a in own_articles]).execute().data or []
-    recent_hashes = {r["url_hash"] for r in existing if parse_iso_dt(r.get("audited_at")) > cutoff}
+    cutoff = now_utc() - timedelta(hours=2)
+    existing = sb.table("own_article_audits").select("url_hash,audited_at,metrics").in_("url_hash", [a["url_hash"] for a in own_articles]).execute().data or []
+    recent_hashes = {
+        r["url_hash"] for r in existing
+        if parse_iso_dt(r.get("audited_at")) > cutoff and isinstance(r.get("metrics"), dict) and "pillar_geo" in r["metrics"]
+    }
 
-    to_audit = [a for a in own_articles if a["url_hash"] not in recent_hashes][:10]
+    to_audit = [a for a in own_articles if a["url_hash"] not in recent_hashes][:12]
     if not to_audit:
         return
 
-    results = await asyncio.gather(*(audit_article_10pt(client, a["url"]) for a in to_audit))
+    results = await asyncio.gather(*(audit_article_20pt(client, a["url"]) for a in to_audit))
     now_iso = now_utc().isoformat()
     rows = []
     for a, m in zip(to_audit, results):
@@ -731,13 +935,22 @@ async def run_own_site_discover_auditor(client: httpx.AsyncClient, sb: Client, a
         })
     if rows:
         sb.table("own_article_audits").upsert(rows).execute()
-        print(f"[Discover Auditor] Scored {len(rows)} published own-site articles.")
+        print(f"[Discover Auditor] Scored {len(rows)} own-site articles on 20-Param 4-Pillar Matrix.")
 
 async def run_xray_on_top_clusters(client: httpx.AsyncClient, sb: Client, clusters: List[Dict[str, Any]]):
-    targets = [c for c in clusters if c["action_verdict"] == "BREAK_NOW" and c.get("top_competitor_url")][:3]
+    targets = [c for c in clusters if c["action_verdict"] == "BREAK_NOW" and c.get("top_competitor_url")][:4]
+    if not targets:
+        return
+    # Prevent duplicate xray_reports bloat for same cluster_key within 2 hours
+    cutoff = now_utc() - timedelta(hours=2)
+    recent = sb.table("xray_reports").select("cluster_key,created_at").in_("cluster_key", [c["cluster_key"] for c in targets]).execute().data or []
+    skip_keys = {r["cluster_key"] for r in recent if parse_iso_dt(r.get("created_at")) > cutoff}
+
     for c in targets:
-        comp_m = await audit_article_10pt(client, c["top_competitor_url"])
-        own_m = await audit_article_10pt(client, c["own_url"]) if c.get("own_url") else {"score": 0, "fix_chips": [f"Story NOT published on {OWN_SITE_NAME} yet!"]}
+        if c["cluster_key"] in skip_keys:
+            continue
+        comp_m = await audit_article_20pt(client, c["top_competitor_url"])
+        own_m = await audit_article_20pt(client, c["own_url"]) if c.get("own_url") else {"score": 0, "fix_chips": [f"Story NOT published on {OWN_SITE_NAME} yet!"]}
         sb.table("xray_reports").insert({
             "cluster_key": c["cluster_key"], "topic_title": c["canonical_title"],
             "competitor_site": c["top_competitor_site"] or "Competitor",
@@ -748,7 +961,7 @@ async def run_xray_on_top_clusters(client: httpx.AsyncClient, sb: Client, cluste
         }).execute()
 
 # ============================================================================
-# 9. TRIGGER-BASED SERPAPI P1 INTEL (CAPPED AT 8/DAY) + TELEGRAM ALERTS
+# 10. TRIGGER-BASED SERPAPI P1 PAA/AIO (8/DAY) + TELEGRAM ALERTS
 # ============================================================================
 
 async def run_serp_intel(client: httpx.AsyncClient, sb: Client, clusters: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -812,22 +1025,25 @@ async def send_telegram_alerts(client: httpx.AsyncClient, sb: Client, brain_pick
             pass
 
 # ============================================================================
-# 10. MAIN ENTRYPOINT
+# 11. MAIN ENTRYPOINT
 # ============================================================================
 
 async def main():
     sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
 
     async with httpx.AsyncClient(http2=True) as client:
-        yt_videos, web_articles, trends_norm, x_tweets = await asyncio.gather(
+        yt_videos, web_articles, live_bundle, x_tweets = await asyncio.gather(
             run_youtube_pulse(client, sb),
             run_web_spider(client, sb),
-            fetch_google_trends_india(client),
+            run_realtime_google_news_and_trends(client, sb),
             run_apify_x_feed(client, sb),
         )
+        trends_norm = live_bundle.get("trends_norm", [])
+        live_headlines = live_bundle.get("live_headlines", [])
         clusters = cluster_and_score(web_articles, yt_videos, trends_norm, sb)
+
         brain_picks, _, _, _ = await asyncio.gather(
-            run_ai_newsroom_brain(client, sb, clusters, x_tweets, yt_videos),
+            run_ai_newsroom_brain(client, sb, clusters, x_tweets, yt_videos, live_headlines),
             run_own_site_discover_auditor(client, sb, web_articles),
             run_xray_on_top_clusters(client, sb, clusters),
             run_serp_intel(client, sb, clusters),
@@ -846,7 +1062,7 @@ async def main():
         except Exception:
             pass
 
-    print("[DONE] V3 Media Pulse cycle complete.")
+    print("[DONE] V3.5 Media Pulse cycle complete.")
 
 if __name__ == "__main__":
     asyncio.run(main())
