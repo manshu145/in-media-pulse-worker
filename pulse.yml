@@ -1,42 +1,39 @@
-name: India Media Pulse (5-Min V3)
+name: India Media Pulse (V6.1 Real-Time)
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'
-  workflow_dispatch:
+schedule:
+  - cron: '*/5 * * * *'
+workflow_dispatch:
+
+concurrency:
+group: newsroom-pulse
+cancel-in-progress: false
 
 jobs:
-  run-pulse:
-    runs-on: ubuntu-latest
-    timeout-minutes: 4
+run-pulse:
+  runs-on: ubuntu-latest
+  timeout-minutes: 10
+  steps:
+    - name: Checkout repo
+      uses: actions/checkout@v4
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+    - name: Install dependencies
+      run: pip install httpx[http2] beautifulsoup4 lxml rapidfuzz supabase
 
-      - name: Install lightweight dependencies
-        run: |
-          pip install --quiet "httpx[http2]" beautifulsoup4 lxml rapidfuzz supabase
-
-      - name: Run V3 Media Pulse, Apify X, AI Brain & Discover Auditor
-        env:
-          OWN_SITE_NAME: ${{ secrets.OWN_SITE_NAME }}
-          OWN_SITE_DOMAIN: ${{ secrets.OWN_SITE_DOMAIN }}
-          OWN_YT_HANDLE: ${{ secrets.OWN_YT_HANDLE }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          X_HANDLES: ${{ secrets.X_HANDLES }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-          PSI_API_KEY: ${{ secrets.PSI_API_KEY }}
-        run: python3 newsroom_pulse_spider.py
+    - name: Run Newsroom Pulse V6.1
+      env:
+        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+        APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+        OWN_SITE_NAME: ${{ secrets.OWN_SITE_NAME }}
+        OWN_SITE_DOMAIN: ${{ secrets.OWN_SITE_DOMAIN }}
+        OWN_YT_HANDLE: ${{ secrets.OWN_YT_HANDLE }}
+      run: python newsroom_pulse_spider.py
